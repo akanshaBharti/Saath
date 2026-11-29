@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { activityStorageKey, clearDemoState, readSavedActivity } from './demoStorage'
-import { contactMatches, normalizeName, parseVoiceCommand } from './voiceCommands'
+import { contactMatches, normalizeName, parseDurationReply, parseVoiceCommand } from './voiceCommands'
 import type { ActivityRecord, Contact, MatchResult } from './types'
 
 type Screen = 'setup' | 'home'
@@ -104,6 +104,33 @@ function HomeScreen({ language, setLanguage, selectedContacts, onToggleContact, 
   const restartTimerRef = useRef<number | null>(null)
   const commandTimerRef = useRef<number | null>(null)
   const speechTranscriptRef = useRef('')
+  const followUpTranscriptRef = useRef('')
+  const matchResultRef = useRef<MatchResult>(matchResult)
+  const voicePromptRef = useRef('')
+  const suppressRecognitionRef = useRef(false)
+  const speakVoiceResponse = (message: string) => {
+    if (!('speechSynthesis' in window)) return
+    suppressRecognitionRef.current = true
+    followUpTranscriptRef.current = ''
+    clearCommandTimer()
+    if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current)
+    restartTimerRef.current = null
+    try { recognitionRef.current?.stop() } catch { /* Recognition may already be stopped. */ }
+    window.speechSynthesis.cancel()
+    const utterance = new SpeechSynthesisUtterance(message)
+    utterance.lang = language === 'हिंदी' ? 'hi-IN' : 'en-IN'
+    utterance.rate = 0.95
+    const resumeRecognition = () => {
+      suppressRecognitionRef.current = false
+      if (!isArmedRef.current || !recognitionRef.current) return
+      try { recognitionRef.current.start() } catch { /* Recognition may already be restarting. */ }
+    }
+    utterance.onend = resumeRecognition
+    utterance.onerror = resumeRecognition
+    window.speechSynthesis.speak(utterance)
+  }
+  const updateMatchResult = (next: MatchResult) => { matchResultRef.current = next; setMatchResult(next) }
+  matchResultRef.current = matchResult
   const stopSharing = (message = 'Location sharing stopped.') => {
     setShareState((current) => ({ ...current, status: 'stopped', endsAt: undefined }))
     onActivity({ title: 'Location sharing stopped', detail: 'Saath stopped the active sharing session.', tone: 'neutral' })
@@ -120,23 +147,58 @@ function HomeScreen({ language, setLanguage, selectedContacts, onToggleContact, 
 
   const clearCommandTimer = () => { if (commandTimerRef.current !== null) window.clearTimeout(commandTimerRef.current); commandTimerRef.current = null }
   const stopListeningAfterCommand = () => { isArmedRef.current = false; clearCommandTimer(); if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current); restartTimerRef.current = null; recognitionRef.current?.stop(); setIsArmed(false); setVoiceMode('heard') }
-  const stopArmedMode = () => { isArmedRef.current = false; heardRef.current = false; clearCommandTimer(); speechTranscriptRef.current = ''; if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current); restartTimerRef.current = null; recognitionRef.current?.stop(); setIsArmed(false); setVoiceMode('idle'); setTranscript(''); setMatchResult({ status: 'idle', duration: 30 }); setVoiceError('') }
+  const stopArmedMode = () => { isArmedRef.current = false; heardRef.current = false; suppressRecognitionRef.current = false; clearCommandTimer(); speechTranscriptRef.current = ''; followUpTranscriptRef.current = ''; voicePromptRef.current = ''; window.speechSynthesis?.cancel(); if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current); restartTimerRef.current = null; recognitionRef.current?.stop(); setIsArmed(false); setVoiceMode('idle'); setTranscript(''); updateMatchResult({ status: 'idle', duration: 30 }); setVoiceError('') }
   const processTranscript = (cleanTranscript: string) => {
     const normalized = normalizeName(cleanTranscript)
+    const trustedContacts = contacts.filter((contact) => selectedContacts.includes(contact.name))
+    const currentMatchResult = matchResultRef.current
     setTranscript(cleanTranscript)
     if (/\bstop\s+(sharing|share)\b|\bstop\s+sharing\s+my\s+location\b|(?:location|live location)\s+(?:share\s+)?(?:band|banda|khatam)\s+(?:karo|kijiye)?|(?:लोकेशन|शेयरिंग).*(?:बंद|रोक)/i.test(cleanTranscript)) { stopSharing('Location sharing stopped by voice command.'); heardRef.current = true; setVoiceMode('heard'); return }
-    if (heardRef.current && matchResult.status === 'uncertain') {
-      const candidate = matchResult.candidates?.find((contact) => contactMatches(contact, normalized))
-      if (candidate) { setMatchResult({ status: 'matched', requestedName: candidate.name, duration: matchResult.duration, contact: candidate }); stopListeningAfterCommand(); return }
+    if (heardRef.current && ['uncertain', 'incomplete', 'not-found'].includes(currentMatchResult.status)) {
+      const duration = parseDurationReply(cleanTranscript)
+      const candidatePool = currentMatchResult.status === 'uncertain' && currentMatchResult.candidates?.length ? currentMatchResult.candidates : trustedContacts
+      const spokenNameCandidates = candidatePool.filter((contact) => contactMatches(contact, normalized))
+      const requestedNameCandidates = trustedContacts.filter((contact) => contactMatches(contact, currentMatchResult.requestedName || ''))
+      const nameCandidates = spokenNameCandidates.length ? spokenNameCandidates : requestedNameCandidates
+
+      if (spokenNameCandidates.length === 1) {
+        const candidate = spokenNameCandidates[0]
+        if (duration || currentMatchResult.duration) {
+          const resolvedDuration = duration || currentMatchResult.duration
+          updateMatchResult({ status: 'matched', requestedName: candidate.name, duration: resolvedDuration, contact: candidate })
+          stopListeningAfterCommand()
+        } else {
+          updateMatchResult({ status: 'incomplete', requestedName: candidate.name, duration: 0 })
+        }
+        return
+      }
+
+      if (spokenNameCandidates.length > 1) {
+        updateMatchResult({ status: 'uncertain', requestedName: currentMatchResult.requestedName, duration: duration || currentMatchResult.duration, candidates: spokenNameCandidates })
+        return
+      }
+
+      if (duration) {
+        if (nameCandidates.length === 1) {
+          updateMatchResult({ status: 'matched', requestedName: nameCandidates[0].name, duration, contact: nameCandidates[0] })
+          stopListeningAfterCommand()
+        } else if (nameCandidates.length > 1) {
+          updateMatchResult({ status: 'uncertain', requestedName: currentMatchResult.requestedName, duration, candidates: nameCandidates })
+        } else {
+          updateMatchResult({ status: 'not-found', requestedName: currentMatchResult.requestedName, duration })
+        }
+        return
+      }
     }
     const wakePhraseDetected = /\b(?:hey\s+)?saath\b|(?:हे|हाय)\s+साथ/i.test(cleanTranscript)
     const directLocationCommand = /(?:live\s+location|current\s+location|location|लोकेशन|जगह)/i.test(cleanTranscript) && /\b(?:to|ko)\b|को/i.test(cleanTranscript)
     if (wakePhraseDetected || directLocationCommand || heardRef.current) {
       heardRef.current = true
       setVoiceMode('heard')
-      const result = parseVoiceCommand(cleanTranscript, contacts.filter((contact) => selectedContacts.includes(contact.name)))
+      const result = parseVoiceCommand(cleanTranscript, trustedContacts)
       if (result.status !== 'idle') {
-        setMatchResult(result)
+        if (['uncertain', 'incomplete', 'not-found'].includes(result.status)) followUpTranscriptRef.current = ''
+        updateMatchResult(result)
         if (result.status === 'matched') stopListeningAfterCommand()
       }
     } else if (!heardRef.current) setVoiceMode('armed')
@@ -145,27 +207,54 @@ function HomeScreen({ language, setLanguage, selectedContacts, onToggleContact, 
 
   const startArmedMode = () => {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
-    setVoiceError(''); setTranscript(''); setMatchResult({ status: 'idle', duration: 30 }); setShareState({ status: 'idle', duration: 30 }); heardRef.current = false; clearCommandTimer(); speechTranscriptRef.current = ''
+    setVoiceError(''); setTranscript(''); updateMatchResult({ status: 'idle', duration: 30 }); setShareState({ status: 'idle', duration: 30 }); heardRef.current = false; suppressRecognitionRef.current = false; voicePromptRef.current = ''; followUpTranscriptRef.current = ''; window.speechSynthesis?.cancel(); clearCommandTimer(); speechTranscriptRef.current = ''
     if (!Recognition) { setVoiceMode('fallback'); setVoiceError('Live speech input is not available in this browser. Try the demo command below.'); return }
-    if (!recognitionRef.current) { const recognition = new Recognition(); recognition.continuous = true; recognition.interimResults = true; recognition.lang = language === 'हिंदी' ? 'hi-IN' : 'en-IN'; recognition.onstart = () => { setIsArmed(true); setVoiceMode('armed') }; recognition.onresult = (event) => { let finalTranscript = speechTranscriptRef.current; let interimTranscript = ''; for (let index = event.resultIndex; index < event.results.length; index += 1) { const result = event.results[index]; const text = result[0].transcript.trim(); if (!text) continue; if (result.isFinal) finalTranscript = `${finalTranscript} ${text}`.trim(); else interimTranscript = `${interimTranscript} ${text}`.trim() } speechTranscriptRef.current = finalTranscript; const nextTranscript = `${finalTranscript} ${interimTranscript}`.trim(); if (!nextTranscript) return; setTranscript(nextTranscript); clearCommandTimer(); commandTimerRef.current = window.setTimeout(() => { processTranscriptRef.current(nextTranscript) }, 2000) }; recognition.onerror = (event) => { if (event.error === 'no-speech') return; clearCommandTimer(); isArmedRef.current = false; setIsArmed(false); setVoiceMode('error'); setVoiceError(event.error === 'not-allowed' ? 'Microphone access was blocked. Allow it in your browser, then try again.' : 'Saath could not hear that. Try arming voice mode again.') }; recognition.onend = () => { if (!isArmedRef.current) return; restartTimerRef.current = window.setTimeout(() => { try { recognition.start() } catch { /* Recognition is already restarting. */ } }, 220) }; recognitionRef.current = recognition }
+    if (!recognitionRef.current) { const recognition = new Recognition(); recognition.continuous = true; recognition.interimResults = true; recognition.lang = language === 'हिंदी' ? 'hi-IN' : 'en-IN'; recognition.onstart = () => { setIsArmed(true); setVoiceMode('armed') }; recognition.onresult = (event) => { let finalTranscript = speechTranscriptRef.current; let interimTranscript = ''; let currentUtterance = ''; for (let index = event.resultIndex; index < event.results.length; index += 1) { const result = event.results[index]; const text = result[0].transcript.trim(); if (!text) continue; currentUtterance = `${currentUtterance} ${text}`.trim(); if (result.isFinal) finalTranscript = `${finalTranscript} ${text}`.trim(); else interimTranscript = `${interimTranscript} ${text}`.trim() } speechTranscriptRef.current = finalTranscript; const nextTranscript = `${finalTranscript} ${interimTranscript}`.trim(); if (!nextTranscript) return; setTranscript(nextTranscript); clearCommandTimer(); const isFollowUp = ['uncertain', 'incomplete', 'not-found'].includes(matchResultRef.current.status); let transcriptToProcess = nextTranscript; if (isFollowUp) { if (currentUtterance) followUpTranscriptRef.current = `${followUpTranscriptRef.current} ${currentUtterance}`.trim(); transcriptToProcess = followUpTranscriptRef.current || nextTranscript } else { followUpTranscriptRef.current = '' } commandTimerRef.current = window.setTimeout(() => { processTranscriptRef.current(transcriptToProcess) }, 2000) }; recognition.onerror = (event) => { if (event.error === 'no-speech') return; clearCommandTimer(); isArmedRef.current = false; setIsArmed(false); setVoiceMode('error'); setVoiceError(event.error === 'not-allowed' ? 'Microphone access was blocked. Allow it in your browser, then try again.' : 'Saath could not hear that. Try arming voice mode again.') }; recognition.onend = () => { if (!isArmedRef.current || suppressRecognitionRef.current) return; restartTimerRef.current = window.setTimeout(() => { try { recognition.start() } catch { /* Recognition is already restarting. */ } }, 220) }; recognitionRef.current = recognition }
     isArmedRef.current = true; setIsArmed(true); setVoiceMode('armed'); try { recognitionRef.current.start() } catch { /* The browser is already starting. */ }
   }
-  const handleDemoCommand = () => { isArmedRef.current = false; heardRef.current = true; clearCommandTimer(); speechTranscriptRef.current = ''; setIsArmed(false); setVoiceError('Demo command loaded. Requesting your current location for 5 minutes…'); processTranscriptRef.current('Hey Saath, send my live location to Didi for 5 minutes.') }
-  useEffect(() => () => { isArmedRef.current = false; clearCommandTimer(); if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current); recognitionRef.current?.stop() }, [])
+  const handleDemoCommand = () => { isArmedRef.current = false; heardRef.current = true; voicePromptRef.current = ''; followUpTranscriptRef.current = ''; window.speechSynthesis?.cancel(); clearCommandTimer(); speechTranscriptRef.current = ''; setIsArmed(false); setVoiceError('Demo command loaded. Requesting your current location for 5 minutes…'); processTranscriptRef.current('Hey Saath, send my live location to Didi for 5 minutes.') }
+  useEffect(() => () => { isArmedRef.current = false; window.speechSynthesis?.cancel(); clearCommandTimer(); if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current); recognitionRef.current?.stop() }, [])
+  useEffect(() => {
+    if (!['uncertain', 'incomplete', 'not-found'].includes(matchResult.status)) return
+    const candidateNames = matchResult.candidates?.map((contact) => contact.name).join('|') || ''
+    const promptKey = `${language}:${matchResult.status}:${matchResult.requestedName || ''}:${candidateNames}:${matchResult.duration}`
+    if (voicePromptRef.current === promptKey) return
+    voicePromptRef.current = promptKey
+    const prompt = language === 'हिंदी'
+      ? matchResult.status === 'uncertain'
+        ? `मुझे ${matchResult.requestedName} नाम के ये trusted people मिले: ${matchResult.candidates?.map((contact) => contact.name).join(' या ')}। कृपया पूरा नाम बोलें।`
+        : matchResult.status === 'incomplete'
+          ? 'आप कितनी देर तक लोकेशन साझा करना चाहते हैं? उदाहरण के लिए, पाँच मिनट कहें।'
+          : 'यह व्यक्ति आपके trusted people में नहीं है। कृपया सही नाम बोलें।'
+      : language === 'Hinglish'
+        ? matchResult.status === 'uncertain'
+          ? `Mujhe ${matchResult.requestedName} naam ke ye trusted people mile: ${matchResult.candidates?.map((contact) => contact.name).join(' ya ')}. Please exact full name boliye.`
+          : matchResult.status === 'incomplete'
+            ? 'Location kitni der share karni hai? Please duration boliye, jaise five minutes.'
+            : 'Yeh person aapke trusted people mein nahi hai. Please exact name boliye.'
+        : matchResult.status === 'uncertain'
+          ? `I found more than one trusted person named ${matchResult.requestedName}: ${matchResult.candidates?.map((contact) => contact.name).join(' or ')}. Please say the exact full name.`
+          : matchResult.status === 'incomplete'
+            ? 'How long should I share your location? Please say a duration, for example five minutes.'
+            : 'That person is not in your trusted people list. Please say the exact name.'
+    speakVoiceResponse(prompt)
+  }, [language, matchResult.status, matchResult.requestedName, matchResult.candidates, matchResult.duration])
   useEffect(() => { if (matchResult.status === 'matched' && locationState.status === 'unknown') requestLocation() }, [matchResult.status, matchResult.contact?.name])
   useEffect(() => { if (matchResult.status !== 'matched' || locationState.status !== 'ready' || shareState.status !== 'idle') return; setShareState({ status: 'sending', contact: matchResult.contact, duration: matchResult.duration }); const timer = window.setTimeout(() => { setShareState({ status: 'sent', contact: matchResult.contact, duration: matchResult.duration, endsAt: Date.now() + matchResult.duration * 60 * 1000 }); onActivity({ title: `Location shared with ${matchResult.contact?.name}`, detail: `WhatsApp demo · ${matchResult.duration} minutes`, tone: 'success' }) }, 700); return () => window.clearTimeout(timer) }, [matchResult.status, matchResult.contact?.name, matchResult.duration, locationState.status])
   useEffect(() => { if (shareState.status !== 'sent' || !shareState.endsAt) return; const timer = window.setInterval(() => { const current = Date.now(); setNow(current); if (current >= shareState.endsAt!) { setShareState((state) => state.status === 'sent' ? { ...state, status: 'expired', endsAt: undefined } : state); onActivity({ title: 'Location sharing expired', detail: 'The sharing timer ended safely.', tone: 'neutral' }) } }, 1000); return () => window.clearInterval(timer) }, [shareState.status, shareState.endsAt])
 
   const remainingSeconds = shareState.endsAt ? Math.max(0, Math.ceil((shareState.endsAt - now) / 1000)) : 0
   const remainingLabel = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, '0')}`
-  const voiceState = matchResult.status === 'matched' ? 'Recipient matched' : matchResult.status === 'uncertain' ? 'Recipient needs clarification' : matchResult.status === 'incomplete' ? 'Time needed' : matchResult.status === 'not-found' ? 'Recipient not found' : voiceMode === 'armed' ? 'Listening for “Hey Saath”' : voiceMode === 'heard' ? 'Wake phrase detected' : voiceMode === 'fallback' ? 'Demo mode ready' : voiceMode === 'error' ? 'Voice mode needs attention' : 'Ready when you are'
+  const voiceState = matchResult.status === 'matched' ? 'Recipient matched' : matchResult.status === 'uncertain' ? 'Listening for clarification' : matchResult.status === 'incomplete' ? 'Listening for duration' : matchResult.status === 'not-found' ? 'Listening for a trusted person' : voiceMode === 'armed' ? 'Listening for “Hey Saath”' : voiceMode === 'heard' ? 'Wake phrase detected' : voiceMode === 'fallback' ? 'Demo mode ready' : voiceMode === 'error' ? 'Voice mode needs attention' : 'Ready when you are'
   const showDemo = !isArmed && matchResult.status === 'idle'
+  const showTranscript = Boolean(transcript) && (matchResult.status === 'idle' || matchResult.status === 'matched')
+  const showVisualMismatchFallback = !('speechSynthesis' in window) && ['uncertain', 'incomplete', 'not-found'].includes(matchResult.status)
   const coordinateLabel = locationState.status === 'ready' ? `${locationState.latitude?.toFixed(4)}, ${locationState.longitude?.toFixed(4)}` : locationState.status === 'requesting' ? 'Finding your current location…' : locationState.status === 'denied' ? 'Location access needed' : 'Captured when you make a request'
 
   if (activeTab !== 'home') return <main className="app-shell"><section className="mobile-app" aria-label="Saath mobile app"><header className="mobile-topbar"><Brand /><div className="header-actions"><div className="language-wrap"><button className="language-button" aria-haspopup="listbox" aria-expanded={languageOpen} onClick={() => setLanguageOpen((open) => !open)}>{language}<ChevronDown /></button>{languageOpen && <div className="language-menu" role="listbox" aria-label="Choose language">{languages.map((option) => <button key={option} role="option" aria-selected={language === option} onClick={() => { setLanguage(option); setLanguageOpen(false) }}>{option}{language === option && <CheckIcon size={15} />}</button>)}</div>}</div><button className="restart-demo-button" onClick={onRestart} aria-label="Restart demo" title="Restart demo">↻</button></div></header><div className="mobile-content tab-content">{activeTab === 'trusted' ? <TrustedPeopleTab selectedContacts={selectedContacts} onToggle={onToggleContact} /> : <ActivityTab activity={activity} />}</div><nav className="bottom-nav" aria-label="Primary navigation"><button className="nav-item" onClick={() => setActiveTab('home')}><HomeIcon /><span>Home</span></button><button className={`nav-item ${activeTab === 'trusted' ? 'active' : ''}`} onClick={() => setActiveTab('trusted')}><PeopleIcon /><span>Trusted people</span></button><button className={`nav-item ${activeTab === 'activity' ? 'active' : ''}`} onClick={() => setActiveTab('activity')}><ActivityIcon /><span>Activity</span></button></nav></section></main>
 
   return <main className="app-shell"><section className="mobile-app" aria-label="Saath mobile app"><header className="mobile-topbar"><Brand /><div className="header-actions"><div className="language-wrap"><button className="language-button" aria-haspopup="listbox" aria-expanded={languageOpen} onClick={() => setLanguageOpen((open) => !open)}>{language}<ChevronDown /></button>{languageOpen && <div className="language-menu" role="listbox" aria-label="Choose language">{languages.map((option) => <button key={option} role="option" aria-selected={language === option} onClick={() => { setLanguage(option); setLanguageOpen(false) }}>{option}{language === option && <CheckIcon size={15} />}</button>)}</div>}</div><button className="restart-demo-button" onClick={onRestart} aria-label="Restart demo" title="Restart demo">↻</button></div></header><div className="mobile-content"><section className="intro"><h1>Good evening, Akansha</h1><p>Share your location safely, just by speaking.</p></section>
-    <section className={`voice-card ${isArmed ? 'is-listening' : ''} ${(voiceMode === 'heard' || matchResult.status === 'matched') ? 'is-heard' : ''}`} aria-label="Armed voice mode"><div className="voice-orbit orbit-one" /><div className="voice-orbit orbit-two" /><button className="mic-button" onClick={isArmed ? stopArmedMode : startArmedMode} aria-label={isArmed ? 'Stop listening' : 'Arm Saath'}><MicIcon /></button><div className={`voice-state ${matchResult.status === 'matched' ? 'is-success' : ''}`} aria-live="polite">{voiceState}</div><p className="voice-note">{isArmed ? 'Keep Saath open while you speak.' : matchResult.status === 'matched' ? `Exact match: ${matchResult.contact?.name}. Location handoff is next.` : matchResult.status === 'uncertain' ? 'Saath will not guess. Say the exact person’s name.' : matchResult.status === 'incomplete' ? 'Say how long, for example “5 minutes”, before Saath sends anything.' : matchResult.status === 'not-found' ? 'That person is not in your trusted people list.' : voiceMode === 'heard' ? 'Saath heard the wake phrase. Now it is checking the recipient.' : 'Arm Saath, then say “Hey Saath” to begin.'}</p><button className="primary-button" onClick={isArmed ? stopArmedMode : startArmedMode}>{isArmed ? 'Stop listening' : 'Arm Saath'} <span aria-hidden="true">→</span></button>{transcript ? <div className="transcript-panel" role="status"><span className="transcript-label">I heard</span><span>“{transcript}”</span></div> : <div className="command-example"><span className="command-icon"><MicIcon size={22} /></span><span>“Hey Saath, send my live location to Didi for 5 minutes.”</span></div>}{matchResult.status !== 'idle' && <div className={`match-panel ${matchResult.status === 'matched' ? 'success' : 'warning'}`}><span className="match-label">{matchResult.status === 'matched' ? 'Safe match' : matchResult.status === 'uncertain' ? 'Clarification needed' : matchResult.status === 'incomplete' ? 'Duration needed' : 'No match'}</span>{matchResult.status === 'matched' && <><strong>{matchResult.contact?.name}</strong><span>Live location · {matchResult.duration} minutes</span></>}{matchResult.status === 'incomplete' && <span>“{matchResult.requestedName}” is ready, but Saath is waiting for an explicit duration.</span>}{matchResult.status === 'uncertain' && <span>Possible matches: {matchResult.candidates?.map((contact) => contact.name).join(' or ')}. Say the exact name to continue.</span>}{matchResult.status === 'not-found' && <span>“{matchResult.requestedName}” is not an exact trusted contact.</span>}</div>}{showDemo && <button className="demo-command" onClick={handleDemoCommand}>Run demo command</button>}</section>
+    <section className={`voice-card ${isArmed ? 'is-listening' : ''} ${(voiceMode === 'heard' || matchResult.status === 'matched') ? 'is-heard' : ''}`} aria-label="Armed voice mode"><div className="voice-orbit orbit-one" /><div className="voice-orbit orbit-two" /><button className="mic-button" onClick={isArmed ? stopArmedMode : startArmedMode} aria-label={isArmed ? 'Stop listening' : 'Arm Saath'}><MicIcon /></button><div className={`voice-state ${matchResult.status === 'matched' ? 'is-success' : ''}`} aria-live="polite">{voiceState}</div><p className="voice-note">{isArmed ? 'Keep Saath open while you speak.' : matchResult.status === 'matched' ? `Exact match: ${matchResult.contact?.name}. Location handoff is next.` : ['uncertain', 'incomplete', 'not-found'].includes(matchResult.status) ? 'Saath is replying by voice. Keep listening.' : voiceMode === 'heard' ? 'Saath heard the wake phrase. Now it is checking the recipient.' : 'Arm Saath, then say “Hey Saath” to begin.'}</p><button className="primary-button" onClick={isArmed ? stopArmedMode : startArmedMode}>{isArmed ? 'Stop listening' : 'Arm Saath'} <span aria-hidden="true">→</span></button>{showTranscript ? <div className="transcript-panel" role="status"><span className="transcript-label">I heard</span><span>“{transcript}”</span></div> : !transcript && <div className="command-example"><span className="command-icon"><MicIcon size={22} /></span><span>“Hey Saath, send my live location to Didi for 5 minutes.”</span></div>}{(matchResult.status === 'matched' || showVisualMismatchFallback) && <div className={`match-panel ${matchResult.status === 'matched' ? 'success' : 'warning'}`}><span className="match-label">{matchResult.status === 'matched' ? 'Safe match' : matchResult.status === 'uncertain' ? 'Clarification needed' : matchResult.status === 'incomplete' ? 'Duration needed' : 'No match'}</span>{matchResult.status === 'matched' && <><strong>{matchResult.contact?.name}</strong><span>Live location · {matchResult.duration} minutes</span></>}{matchResult.status === 'incomplete' && <span>“{matchResult.requestedName}” is ready, but Saath is waiting for an explicit duration.</span>}{matchResult.status === 'uncertain' && <span>Possible matches: {matchResult.candidates?.map((contact) => contact.name).join(' or ')}. Say the exact name to continue.</span>}{matchResult.status === 'not-found' && <span>“{matchResult.requestedName}” is not an exact trusted contact.</span>}</div>}{showDemo && <button className="demo-command" onClick={handleDemoCommand}>Run demo command</button>}</section>
     {voiceError && <p className="notice" role="alert">{voiceError}</p>}<section className={`location-card ${shareState.status === 'sent' ? 'share-active' : ''} ${locationState.status === 'denied' ? 'share-warning' : ''}`} aria-label="Location and sharing status"><div className="location-icon"><PinIcon size={28} /></div><div className="location-copy">{shareState.status === 'sent' ? <><strong>Sharing live location with {shareState.contact?.name}</strong><span>Live location · WhatsApp demo · {remainingLabel} remaining</span></> : shareState.status === 'sending' ? <><strong>Preparing live location for {shareState.contact?.name}</strong><span>Sending to this trusted person via WhatsApp demo…</span></> : shareState.status === 'expired' ? <><strong>Location sharing ended</strong><span>The timer expired safely.</span></> : shareState.status === 'stopped' ? <><strong>Location sharing stopped</strong><span>Saath is ready for your next request.</span></> : <><strong>{locationState.status === 'ready' ? 'Location captured' : locationState.status === 'denied' ? 'Location access needed' : 'Location ready for requests'}</strong><span>{coordinateLabel}</span></>}{locationState.status === 'ready' && shareState.status !== 'sent' && <a className="location-link" href={`https://maps.google.com/?q=${locationState.latitude},${locationState.longitude}`} target="_blank" rel="noreferrer">Open in Maps</a>}</div>{shareState.status === 'sent' ? <button className="stop-sharing-button" onClick={() => stopSharing()}>Stop sharing</button> : locationState.status === 'denied' ? <div className="location-actions"><button className="retry-location" onClick={requestLocation}>Try again</button><button className="demo-location" onClick={useDemoLocation}>Use demo location</button></div> : <CheckIcon size={21} />}</section>
     </div><nav className="bottom-nav" aria-label="Primary navigation"><button className="nav-item active" aria-current="page" onClick={() => setActiveTab('home')}><HomeIcon /><span>Home</span></button><button className="nav-item" onClick={() => setActiveTab('trusted')}><PeopleIcon /><span>Trusted people</span></button><button className="nav-item" onClick={() => setActiveTab('activity')}><ActivityIcon /><span>Activity</span></button></nav></section></main>
 }
